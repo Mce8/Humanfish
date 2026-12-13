@@ -1,4 +1,5 @@
 # Humanfish
+<img width="1385" height="946" alt="humanfish" src="https://github.com/user-attachments/assets/bc256ac8-57da-4d39-8a09-4f889da54112" />
 
 Humanfish is an experimental chess-position difficulty analyzer built around Stockfish.
 The first prototype reports how many moves stay close to the best engine score at each

@@ -77,6 +77,7 @@ def analyze_position(payload: dict) -> dict:
 
     depth = bounded_setting(payload, "depth", 14, 1, 30)
     variants = min(bounded_setting(payload, "variants", 3, 1, 8), root.legal_moves.count())
+    candidates = min(bounded_setting(payload, "candidates", 5, 1, 12), root.legal_moves.count())
     plies = bounded_setting(payload, "plies", 4, 1, 20)
     count_depth = bounded_setting(payload, "countDepth", 3, 1, 15)
     margin_cp = bounded_setting(payload, "margin", 50, 0, 500)
@@ -96,7 +97,8 @@ def analyze_position(payload: dict) -> dict:
             if not legal_count:
                 break
             node_infos = engine.analyse(
-                line_board, chess.engine.Limit(depth=count_depth), multipv=legal_count
+                line_board, chess.engine.Limit(depth=count_depth),
+                multipv=min(candidates, legal_count)
             )
             scores = [item["score"].pov(line_board.turn).score(mate_score=100_000)
                       for item in node_infos]
@@ -110,8 +112,8 @@ def analyze_position(payload: dict) -> dict:
         lines.append({"moves": san_line, "firstMove": pv[0].uci(), "score": score / 100,
                       "difficulty": difficulty, "critical": sum(n == 1 for n in counts),
                       "positions": len(counts), "nodes": nodes})
-    return {"lines": lines,
-            "note": f"Good move = within {margin_cp / 100:.2f} pawns of best; count depth {count_depth}."}
+    return {"lines": lines, "candidates": candidates,
+            "note": f"Counts within {margin_cp / 100:.2f} pawns among Stockfish's top {candidates} candidate moves; count depth {count_depth}."}
 
 
 def evaluate_position(payload: dict) -> dict:
@@ -120,9 +122,17 @@ def evaluate_position(payload: dict) -> dict:
         return {"message": f"Game over: {root.result()}"}
     depth = bounded_setting(payload, "depth", 14, 1, 30)
     variants = min(bounded_setting(payload, "variants", 3, 1, 8), root.legal_moves.count())
-    infos = get_engine().analyse(root, chess.engine.Limit(depth=depth), multipv=variants)
+    candidates = min(bounded_setting(payload, "candidates", 5, 1, 12), root.legal_moves.count())
+    margin_cp = bounded_setting(payload, "margin", 50, 0, 500)
+    human_weight = bounded_setting(payload, "humanWeight", 25, 0, 100)
+    infos = get_engine().analyse(root, chess.engine.Limit(depth=depth),
+                                 multipv=min(max(variants, candidates), root.legal_moves.count()))
+    root_scores = [info["score"].pov(root.turn).score(mate_score=100_000) for info in infos]
+    best_candidate = max(root_scores)
+    good_candidates = sum(value >= best_candidate - margin_cp for value in root_scores[:candidates])
+    human_difficulty = 100 / good_candidates if good_candidates else 0
     lines = []
-    for info in infos:
+    for info in infos[:variants]:
         score = info["score"].pov(chess.WHITE)
         cp = score.score(mate_score=100_000)
         pv = info.get("pv", [])
@@ -130,7 +140,16 @@ def evaluate_position(payload: dict) -> dict:
         lines.append({"score": cp, "label": f"M{score.mate()}" if score.is_mate()
                       else f"{cp / 100:+.2f}", "pv": san,
                       "firstMove": pv[0].uci() if pv else None})
-    return {"depth": depth, "lines": lines}
+    raw_score_cp = lines[0]["score"] if lines else 0
+    mate_position = bool(lines and lines[0]["label"].startswith("M"))
+    adjustment = 0 if mate_position else round(
+        human_difficulty * human_weight / 100
+    ) * (-1 if root.turn else 1)
+    human_score_cp = raw_score_cp + adjustment
+    return {"depth": depth, "lines": lines, "rawScore": raw_score_cp,
+            "humanScore": human_score_cp, "humanDifficulty": human_difficulty,
+            "goodCandidates": good_candidates, "candidateCount": min(candidates, root.legal_moves.count()),
+            "humanAdjustment": adjustment}
 
 
 class Handler(BaseHTTPRequestHandler):

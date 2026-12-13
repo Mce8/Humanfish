@@ -36,10 +36,13 @@ Stockfish source and its license notices are preserved in `Stockfish-master`. Se
 
 The local browser UI lets you play both colors, undo moves, start a new game, and
 continuously see Stockfish's current evaluation and principal variations. Candidate
-lines are clickable and play their first move on the board. The left and right arrow
-keys undo and redo moves. The evaluation bar sits
-beside the board. Settings for search depth, MultiPV variants, line length, move-count
-depth, and good-move threshold are in the collapsible Analysis settings section.
+lines are clickable and play their first move on the board. Difficulty counts near-best
+moves among a configurable number of Stockfish's leading candidate moves instead of
+searching every legal move. The evaluation bar combines Stockfish's raw score with a
+small, configurable human-pressure adjustment; both scores are shown. The left and right arrow
+keys undo and redo moves. Settings for search depth, MultiPV variants, line length,
+move-count depth, candidate count, human impact, and good-move threshold are in the
+collapsible Analysis settings section.
 Install the same Python dependency, then run:
 
 ```powershell

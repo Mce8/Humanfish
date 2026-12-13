@@ -76,6 +76,43 @@ def scarcity_score(good_moves: int, candidates: int) -> float:
     return 100.0 * (candidates - good_moves) / (candidates - 1)
 
 
+def only_move_difficulty(board: chess.Board, pv: list[chess.Move]) -> tuple[float, str]:
+    """Estimate whether the unique strong move is obvious or tactically subtle."""
+    if not pv:
+        return 100.0, "Only strong move"
+    move = pv[0]
+    mover = board.piece_at(move.from_square)
+    opponent = not board.turn
+
+    if board.is_capture(move) and board.move_stack:
+        last = board.peek()
+        if board.is_capture(last) and last.to_square == move.to_square:
+            return 25.0, "Obvious recapture / trade"
+
+    was_attacked = board.is_attacked_by(opponent, move.from_square)
+    after = board.copy()
+    after.push(move)
+    is_attacked_after = after.is_attacked_by(opponent, move.to_square)
+    if was_attacked and not is_attacked_after and not board.is_capture(move):
+        return 30.0, "Safe escape for an attacked piece"
+
+    if len(pv) > 1:
+        reply = pv[1]
+        if (not board.is_capture(move) and after.is_capture(reply)
+                and reply.to_square == move.to_square):
+            return 100.0, "Subtle sacrifice accepted in the best line"
+        if board.is_capture(move) and after.is_capture(reply) and reply.to_square == move.to_square:
+            return 35.0, "Clear exchange / trade"
+
+    if after.is_check():
+        return 60.0, "Forcing check"
+    if board.is_capture(move):
+        return 55.0, "Forcing capture"
+    if mover and mover.piece_type == chess.KING:
+        return 65.0, "King safety move"
+    return 85.0, "Quiet unique move"
+
+
 def analyze_position(payload: dict) -> dict:
     engine = get_engine()
     root = BOARD.copy()
@@ -111,13 +148,18 @@ def analyze_position(payload: dict) -> dict:
                       for item in node_infos]
             best = max(scores)
             good = sum(value >= best - margin_cp for value in scores)
+            checked = min(candidates, legal_count)
+            node_difficulty = scarcity_score(good, checked)
+            reason = "Several good moves"
+            if good == 1:
+                node_difficulty, reason = only_move_difficulty(line_board,
+                                                               node_infos[0].get("pv", []))
             counts.append(good)
             nodes.append({"side": "White" if line_board.turn else "Black",
-                          "move": move.uci(), "good": good,
-                          "checked": min(candidates, legal_count), "legal": legal_count})
+                          "move": move.uci(), "good": good, "difficulty": node_difficulty,
+                          "reason": reason, "checked": checked, "legal": legal_count})
             line_board.push(move)
-        difficulty = (sum(scarcity_score(node["good"], node["checked"]) for node in nodes)
-                      / len(nodes)) if nodes else 0
+        difficulty = (sum(node["difficulty"] for node in nodes) / len(nodes)) if nodes else 0
         lines.append({"moves": san_line, "firstMove": pv[0].uci(), "score": score / 100,
                       "difficulty": difficulty, "critical": sum(n == 1 for n in counts),
                       "positions": len(counts), "nodes": nodes})
@@ -141,6 +183,9 @@ def evaluate_position(payload: dict) -> dict:
     good_candidates = sum(value >= best_candidate - margin_cp for value in root_scores[:candidates])
     checked_candidates = min(candidates, root.legal_moves.count())
     human_difficulty = scarcity_score(good_candidates, checked_candidates)
+    human_reason = "Several good candidates" if good_candidates > 1 else ""
+    if good_candidates == 1:
+        human_difficulty, human_reason = only_move_difficulty(root, infos[0].get("pv", []))
     lines = []
     for info in infos[:variants]:
         score = info["score"].pov(chess.WHITE)
@@ -159,7 +204,7 @@ def evaluate_position(payload: dict) -> dict:
     return {"depth": depth, "lines": lines, "rawScore": raw_score_cp,
             "humanScore": human_score_cp, "humanDifficulty": human_difficulty,
             "goodCandidates": good_candidates, "candidateCount": min(candidates, root.legal_moves.count()),
-            "humanAdjustment": adjustment}
+            "humanAdjustment": adjustment, "humanReason": human_reason}
 
 
 class Handler(BaseHTTPRequestHandler):

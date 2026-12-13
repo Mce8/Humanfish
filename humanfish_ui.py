@@ -176,7 +176,7 @@ def analyze_position(payload: dict) -> dict:
 def evaluate_position(payload: dict) -> dict:
     root = BOARD.copy()
     if root.is_game_over():
-        return {"message": f"Game over: {root.result()}"}
+        return {"message": f"Game over: {root.result()}", "result": root.result()}
     depth = bounded_setting(payload, "depth", 14, 1, 30)
     variants = min(bounded_setting(payload, "variants", 3, 1, 8), root.legal_moves.count())
     candidates = min(bounded_setting(payload, "candidates", 5, 1, 12), root.legal_moves.count())
@@ -197,6 +197,11 @@ def evaluate_position(payload: dict) -> dict:
     human_reason = "Several good candidates" if good_candidates > 1 else ""
     if good_candidates == 1:
         human_difficulty, human_reason = only_move_difficulty(root, infos[0].get("pv", []))
+    only_move_difficulty_score, only_move_reason = (human_difficulty, human_reason)
+    if good_candidates != 1:
+        only_move_difficulty_score, only_move_reason = only_move_difficulty(
+            root, infos[0].get("pv", []) if infos else []
+        )
     lines = []
     for info in infos[:variants]:
         score = info["score"].pov(chess.WHITE)
@@ -218,7 +223,10 @@ def evaluate_position(payload: dict) -> dict:
             "humanScore": human_score_cp, "humanDifficulty": human_difficulty,
             "goodCandidates": good_candidates, "candidateCount": min(candidates, root.legal_moves.count()),
             "humanAdjustment": adjustment, "humanReason": human_reason,
-            "winChance": win_chance, "tension": tension}
+            "winChance": win_chance, "tension": tension,
+            "candidateWdl": root_wdl[:candidates],
+            "onlyMoveDifficulty": only_move_difficulty_score,
+            "onlyMoveReason": only_move_reason}
     if len(EVAL_CACHE) >= EVAL_CACHE_LIMIT:
         EVAL_CACHE.pop(next(iter(EVAL_CACHE)))
     EVAL_CACHE[cache_key] = result

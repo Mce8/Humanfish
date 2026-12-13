@@ -21,9 +21,10 @@ position along several candidate lines.
    py .\human_difficulty.py "C:\path\to\stockfish.exe" --depth 4 --line-depth 8 --plies 6 --variants 2
    ```
 
-By default, a move counts as good when its score is no more than 50 centipawns below
-the best move in that position. Use `--margin-cp` to change this threshold. The tool
-prints the normal Stockfish evaluation and the difficulty estimate separately.
+By default, a move counts as good when its expected score under Stockfish's WDL model
+is within 50 thousandths (5 percentage points) of the best move. Use `--margin-cp`
+to change this threshold. The tool prints the normal Stockfish evaluation and the
+difficulty estimate separately.
 
 The analyzer performs a MultiPV search over all legal moves at every measured position.
 That can take a long time at high depth or with many candidate lines. Start with the
@@ -47,11 +48,12 @@ collapsible Analysis settings section.
 Install the same Python dependency, then run:
 
 ```powershell
-py .\humanfish_ui.py "C:\path\to\stockfish.exe"
+py .\humanfish_ui.py
 ```
 
 Open the address printed in the terminal (by default `http://127.0.0.1:8765`).
-You can omit the executable path to play without engine analysis. The engine re-analyzes
+Stockfish is auto-detected beside the scripts or on Windows PATH. You can still pass
+an explicit executable path. Without a detected engine, the board works in play-only mode. The engine re-analyzes
 after every move and when a setting changes. Difficulty also refreshes automatically;
 its calculation may take longer because it checks legal moves at each sampled position.
 Stop the local server with Ctrl+C.

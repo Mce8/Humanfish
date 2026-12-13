@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import statistics
 import sys
+import shutil
 from pathlib import Path
 
 try:
@@ -34,8 +35,11 @@ def near_best_counts(engine: chess.engine.SimpleEngine, board: chess.Board, dept
     else:
         infos = engine.analyse(board, chess.engine.Limit(depth=depth), multipv=legal_count)
         scored = [info["score"].pov(board.turn).score(mate_score=100_000) for info in infos]
+        expected = [info["score"].pov(board.turn).wdl(model="sf", ply=board.ply()).expectation()
+                    for info in infos]
         best = max(scored)
-        good = sum(score >= best - margin_cp for score in scored)
+        best_expected = max(expected)
+        good = sum(value >= best_expected - margin_cp / 1000 for value in expected)
         result = (good, legal_count, best)
 
     cache[key] = result
@@ -53,22 +57,27 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Count near-best moves at every position along Stockfish PV lines."
     )
-    parser.add_argument("engine", type=Path, help="Path to the compiled Stockfish executable")
+    parser.add_argument("engine", type=Path, nargs="?", help="Path to Stockfish (auto-detected if omitted)")
     parser.add_argument("--fen", default=chess.STARTING_FEN, help="Starting position in FEN")
     parser.add_argument("--depth", type=int, default=8, help="Depth for each position's move count")
     parser.add_argument("--line-depth", type=int, default=12, help="Depth used to obtain candidate lines")
     parser.add_argument("--plies", type=int, default=8, help="Positions to score on each candidate line")
     parser.add_argument("--variants", type=int, default=3, help="Candidate lines from the start position")
     parser.add_argument("--margin-cp", type=int, default=50,
-                        help="A move counts as good when within this many centipawns of best")
+                        help="WDL expected-score margin in thousandths (default 50 = 5%%)")
     args = parser.parse_args()
 
     if args.depth < 1 or args.line_depth < 1 or args.plies < 1 or args.variants < 1:
         parser.error("depth, line-depth, plies, and variants must all be positive")
     if args.margin_cp < 0:
         parser.error("margin-cp cannot be negative")
-    if not args.engine.is_file():
-        parser.error(f"Stockfish executable not found: {args.engine}")
+    engine_path = args.engine
+    if engine_path is None:
+        local = Path(__file__).resolve().with_name("stockfish.exe")
+        found = shutil.which("stockfish.exe") or shutil.which("stockfish")
+        engine_path = local if local.is_file() else (Path(found) if found else None)
+    if engine_path is None or not engine_path.is_file():
+        parser.error("Stockfish not found; put stockfish.exe beside this script, add it to PATH, or pass its path")
 
     try:
         root = chess.Board(args.fen)
@@ -77,13 +86,13 @@ def main() -> int:
 
     cache: dict[str, tuple[int, int, int]] = {}
     try:
-        with chess.engine.SimpleEngine.popen_uci(str(args.engine)) as engine:
+        with chess.engine.SimpleEngine.popen_uci(str(engine_path)) as engine:
             root_lines = engine.analyse(
                 root, chess.engine.Limit(depth=args.line_depth), multipv=args.variants
             )
 
             print(f"Starting position: {root.fen()}")
-            print(f"Good move rule: within {args.margin_cp} cp; count depth: {args.depth}")
+            print(f"Good move rule: within {args.margin_cp / 10:.1f}% expected score; count depth: {args.depth}")
             for index, info in enumerate(root_lines, start=1):
                 pv = info.get("pv", [])
                 if not pv:

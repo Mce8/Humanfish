@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,14 +13,18 @@ from urllib.parse import urlparse
 
 import chess
 import chess.engine
+import chess.pgn
 
 
 ROOT = Path(__file__).resolve().parent
 BOARD = chess.Board()
+BASE_FEN = chess.STARTING_FEN
 REDO_STACK: list[chess.Move] = []
 ENGINE: chess.engine.SimpleEngine | None = None
 ENGINE_PATH: Path | None = None
 LOCK = threading.RLock()
+EVAL_CACHE: dict[tuple[str, tuple[tuple[str, int], ...]], dict] = {}
+EVAL_CACHE_LIMIT = 512
 
 
 def game_state() -> dict:
@@ -48,6 +53,7 @@ def game_state() -> dict:
         "over": BOARD.is_game_over(),
         "result": BOARD.result() if BOARD.is_game_over() else None,
         "moves": [moves_text],
+        "moveList": [{"ply": i + 1, "san": san} for i, san in enumerate(san_moves)],
         "fen": BOARD.fen(),
     }
 
@@ -124,7 +130,7 @@ def analyze_position(payload: dict) -> dict:
     candidates = min(bounded_setting(payload, "candidates", 5, 1, 12), root.legal_moves.count())
     plies = bounded_setting(payload, "plies", 4, 1, 20)
     count_depth = bounded_setting(payload, "countDepth", 3, 1, 15)
-    margin_cp = bounded_setting(payload, "margin", 50, 0, 500)
+    margin_wdl = bounded_setting(payload, "margin", 50, 0, 500) / 1000
     root_lines = engine.analyse(root, chess.engine.Limit(depth=depth), multipv=variants)
     lines = []
     for info in root_lines:
@@ -144,10 +150,10 @@ def analyze_position(payload: dict) -> dict:
                 line_board, chess.engine.Limit(depth=count_depth),
                 multipv=min(candidates, legal_count)
             )
-            scores = [item["score"].pov(line_board.turn).score(mate_score=100_000)
-                      for item in node_infos]
-            best = max(scores)
-            good = sum(value >= best - margin_cp for value in scores)
+            probabilities = [item["score"].pov(line_board.turn).wdl(model="sf", ply=line_board.ply()).expectation()
+                             for item in node_infos]
+            best = max(probabilities)
+            good = sum(value >= best - margin_wdl for value in probabilities)
             checked = min(candidates, legal_count)
             node_difficulty = scarcity_score(good, checked)
             reason = "Several good moves"
@@ -164,7 +170,7 @@ def analyze_position(payload: dict) -> dict:
                       "difficulty": difficulty, "critical": sum(n == 1 for n in counts),
                       "positions": len(counts), "nodes": nodes})
     return {"lines": lines, "candidates": candidates,
-            "note": f"Counts within {margin_cp / 100:.2f} pawns among Stockfish's top {candidates} candidate moves; count depth {count_depth}."}
+            "note": f"Counts within {margin_wdl:.0%} expected-score probability among Stockfish's top {candidates} candidate moves; count depth {count_depth}."}
 
 
 def evaluate_position(payload: dict) -> dict:
@@ -176,11 +182,16 @@ def evaluate_position(payload: dict) -> dict:
     candidates = min(bounded_setting(payload, "candidates", 5, 1, 12), root.legal_moves.count())
     margin_cp = bounded_setting(payload, "margin", 50, 0, 500)
     human_weight = bounded_setting(payload, "humanWeight", 50, 0, 100)
+    cache_key = (root.fen(), tuple(sorted((k, int(payload.get(k, default))) for k, default in
+                                          (("depth", 14), ("variants", 3), ("candidates", 5), ("margin", 50), ("humanWeight", 50)))))
+    if cache_key in EVAL_CACHE:
+        return EVAL_CACHE[cache_key]
     infos = get_engine().analyse(root, chess.engine.Limit(depth=depth),
                                  multipv=min(max(variants, candidates), root.legal_moves.count()))
     root_scores = [info["score"].pov(root.turn).score(mate_score=100_000) for info in infos]
-    best_candidate = max(root_scores)
-    good_candidates = sum(value >= best_candidate - margin_cp for value in root_scores[:candidates])
+    root_wdl = [info["score"].pov(root.turn).wdl(model="sf", ply=root.ply()).expectation() for info in infos]
+    best_candidate = max(root_wdl)
+    good_candidates = sum(value >= best_candidate - margin_cp / 1000 for value in root_wdl[:candidates])
     checked_candidates = min(candidates, root.legal_moves.count())
     human_difficulty = scarcity_score(good_candidates, checked_candidates)
     human_reason = "Several good candidates" if good_candidates > 1 else ""
@@ -197,14 +208,21 @@ def evaluate_position(payload: dict) -> dict:
                       "firstMove": pv[0].uci() if pv else None})
     raw_score_cp = lines[0]["score"] if lines else 0
     mate_position = bool(lines and lines[0]["label"].startswith("M"))
+    win_chance = root_wdl[0] if root_wdl else 0.5
+    tension = max(0.0, 1.0 - abs(win_chance - 0.5) * 2)
     adjustment = 0 if mate_position else round(
-        human_difficulty * human_weight / 100
+        human_difficulty * human_weight / 100 * tension
     ) * (-1 if root.turn else 1)
     human_score_cp = raw_score_cp + adjustment
-    return {"depth": depth, "lines": lines, "rawScore": raw_score_cp,
+    result = {"depth": depth, "lines": lines, "rawScore": raw_score_cp,
             "humanScore": human_score_cp, "humanDifficulty": human_difficulty,
             "goodCandidates": good_candidates, "candidateCount": min(candidates, root.legal_moves.count()),
-            "humanAdjustment": adjustment, "humanReason": human_reason}
+            "humanAdjustment": adjustment, "humanReason": human_reason,
+            "winChance": win_chance, "tension": tension}
+    if len(EVAL_CACHE) >= EVAL_CACHE_LIMIT:
+        EVAL_CACHE.pop(next(iter(EVAL_CACHE)))
+    EVAL_CACHE[cache_key] = result
+    return result
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -249,6 +267,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(page)
 
     def do_POST(self) -> None:
+        global BOARD, BASE_FEN
         try:
             payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
             path = urlparse(self.path).path
@@ -281,8 +300,34 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(game_state())
                 elif path == "/api/new":
                     BOARD.reset()
+                    BASE_FEN = chess.STARTING_FEN
                     REDO_STACK.clear()
                     self.send_json(game_state())
+                elif path == "/api/goto":
+                    target = bounded_setting(payload, "ply", 0, 0, len(BOARD.move_stack))
+                    moves = list(BOARD.move_stack)[:target]
+                    BOARD = chess.Board(BASE_FEN)
+                    for move in moves: BOARD.push(move)
+                    REDO_STACK.clear()
+                    self.send_json(game_state())
+                elif path == "/api/load":
+                    text = str(payload.get("text", "")).strip()
+                    try:
+                        if text.startswith("[") or "1." in text or "[Event" in text:
+                            import io
+                            game = chess.pgn.read_game(io.StringIO(text))
+                            if game is None:
+                                raise ValueError("No valid PGN game found.")
+                            BOARD = game.board()
+                            BASE_FEN = BOARD.fen()
+                            for move in game.mainline_moves(): BOARD.push(move)
+                        else:
+                            BOARD = chess.Board(text)
+                            BASE_FEN = BOARD.fen()
+                        REDO_STACK.clear()
+                        self.send_json(game_state())
+                    except (ValueError, chess.InvalidFenError) as exc:
+                        self.send_json({"error": f"Could not load FEN/PGN: {exc}"}, 400)
                 elif path == "/api/analyze":
                     self.send_json(analyze_position(payload))
                 elif path == "/api/eval":
@@ -326,7 +371,11 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     ENGINE_PATH = args.engine.resolve() if args.engine else None
-    if ENGINE_PATH and not ENGINE_PATH.is_file():
+    if ENGINE_PATH is None:
+        local = ROOT / "stockfish.exe"
+        found = shutil.which("stockfish.exe") or shutil.which("stockfish")
+        ENGINE_PATH = local if local.is_file() else (Path(found).resolve() if found else None)
+    if args.engine and not ENGINE_PATH.is_file():
         parser.error(f"Stockfish executable not found: {ENGINE_PATH}")
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"Humanfish is ready at http://127.0.0.1:{args.port} (press Ctrl+C to stop)")

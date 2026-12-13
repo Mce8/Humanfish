@@ -28,7 +28,8 @@ def game_state() -> dict:
         for file in range(8):
             piece = BOARD.piece_at(chess.square(file, rank))
             squares.append(
-                {"symbol": piece.unicode_symbol(), "color": "white" if piece.color else "black"}
+                {"symbol": piece.unicode_symbol(), "type": chess.piece_name(piece.piece_type),
+                 "color": "white" if piece.color else "black"}
                 if piece else None
             )
     history_board = chess.Board()
@@ -69,6 +70,12 @@ def bounded_setting(payload: dict, name: str, default: int, low: int, high: int)
     return max(low, min(high, value))
 
 
+def scarcity_score(good_moves: int, candidates: int) -> float:
+    if candidates <= 1:
+        return 100.0 if good_moves <= 1 else 0.0
+    return 100.0 * (candidates - good_moves) / (candidates - 1)
+
+
 def analyze_position(payload: dict) -> dict:
     engine = get_engine()
     root = BOARD.copy()
@@ -106,9 +113,11 @@ def analyze_position(payload: dict) -> dict:
             good = sum(value >= best - margin_cp for value in scores)
             counts.append(good)
             nodes.append({"side": "White" if line_board.turn else "Black",
-                          "move": move.uci(), "good": good, "legal": legal_count})
+                          "move": move.uci(), "good": good,
+                          "checked": min(candidates, legal_count), "legal": legal_count})
             line_board.push(move)
-        difficulty = (100 * sum(1 / count for count in counts) / len(counts)) if counts else 0
+        difficulty = (sum(scarcity_score(node["good"], node["checked"]) for node in nodes)
+                      / len(nodes)) if nodes else 0
         lines.append({"moves": san_line, "firstMove": pv[0].uci(), "score": score / 100,
                       "difficulty": difficulty, "critical": sum(n == 1 for n in counts),
                       "positions": len(counts), "nodes": nodes})
@@ -124,13 +133,14 @@ def evaluate_position(payload: dict) -> dict:
     variants = min(bounded_setting(payload, "variants", 3, 1, 8), root.legal_moves.count())
     candidates = min(bounded_setting(payload, "candidates", 5, 1, 12), root.legal_moves.count())
     margin_cp = bounded_setting(payload, "margin", 50, 0, 500)
-    human_weight = bounded_setting(payload, "humanWeight", 25, 0, 100)
+    human_weight = bounded_setting(payload, "humanWeight", 50, 0, 100)
     infos = get_engine().analyse(root, chess.engine.Limit(depth=depth),
                                  multipv=min(max(variants, candidates), root.legal_moves.count()))
     root_scores = [info["score"].pov(root.turn).score(mate_score=100_000) for info in infos]
     best_candidate = max(root_scores)
     good_candidates = sum(value >= best_candidate - margin_cp for value in root_scores[:candidates])
-    human_difficulty = 100 / good_candidates if good_candidates else 0
+    checked_candidates = min(candidates, root.legal_moves.count())
+    human_difficulty = scarcity_score(good_candidates, checked_candidates)
     lines = []
     for info in infos[:variants]:
         score = info["score"].pov(chess.WHITE)

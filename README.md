@@ -39,7 +39,8 @@ continuously see Stockfish's current evaluation and principal variations. Candid
 lines are clickable and play their first move on the board. Difficulty counts near-best
 moves among a configurable number of Stockfish's leading candidate moves instead of
 searching every legal move. The evaluation bar combines Stockfish's raw score with a
-small, configurable human-pressure adjustment; both scores are shown. The left and right arrow
+human-pressure adjustment; both scores are shown. At the default 50% impact, the adjustment
+can move the score by up to 0.50 pawns when only one candidate is good. The left and right arrow
 keys undo and redo moves. Settings for search depth, MultiPV variants, line length,
 move-count depth, candidate count, human impact, and good-move threshold are in the
 collapsible Analysis settings section.

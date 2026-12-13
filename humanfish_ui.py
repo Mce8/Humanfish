@@ -16,6 +16,7 @@ import chess.engine
 
 ROOT = Path(__file__).resolve().parent
 BOARD = chess.Board()
+REDO_STACK: list[chess.Move] = []
 ENGINE: chess.engine.SimpleEngine | None = None
 ENGINE_PATH: Path | None = None
 LOCK = threading.RLock()
@@ -60,14 +61,26 @@ def get_engine() -> chess.engine.SimpleEngine:
     return ENGINE
 
 
-def analyze_position() -> dict:
+def bounded_setting(payload: dict, name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(payload.get(name, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(low, min(high, value))
+
+
+def analyze_position(payload: dict) -> dict:
     engine = get_engine()
     root = BOARD.copy()
     if root.is_game_over():
         return {"message": "The game is over; there is no position to analyze."}
 
-    variants = min(2, root.legal_moves.count())
-    root_lines = engine.analyse(root, chess.engine.Limit(depth=8), multipv=variants)
+    depth = bounded_setting(payload, "depth", 14, 1, 30)
+    variants = min(bounded_setting(payload, "variants", 3, 1, 8), root.legal_moves.count())
+    plies = bounded_setting(payload, "plies", 4, 1, 20)
+    count_depth = bounded_setting(payload, "countDepth", 3, 1, 15)
+    margin_cp = bounded_setting(payload, "margin", 50, 0, 500)
+    root_lines = engine.analyse(root, chess.engine.Limit(depth=depth), multipv=variants)
     lines = []
     for info in root_lines:
         pv = info.get("pv", [])
@@ -78,26 +91,46 @@ def analyze_position() -> dict:
         score = info["score"].pov(root.turn).score(mate_score=100_000)
         counts = []
         nodes = []
-        for move in pv[:4]:
+        for move in pv[:plies]:
             legal_count = line_board.legal_moves.count()
             if not legal_count:
                 break
             node_infos = engine.analyse(
-                line_board, chess.engine.Limit(depth=3), multipv=legal_count
+                line_board, chess.engine.Limit(depth=count_depth), multipv=legal_count
             )
             scores = [item["score"].pov(line_board.turn).score(mate_score=100_000)
                       for item in node_infos]
             best = max(scores)
-            good = sum(value >= best - 50 for value in scores)
+            good = sum(value >= best - margin_cp for value in scores)
             counts.append(good)
             nodes.append({"side": "White" if line_board.turn else "Black",
                           "move": move.uci(), "good": good, "legal": legal_count})
             line_board.push(move)
         difficulty = (100 * sum(1 / count for count in counts) / len(counts)) if counts else 0
-        lines.append({"moves": san_line, "score": score / 100,
+        lines.append({"moves": san_line, "firstMove": pv[0].uci(), "score": score / 100,
                       "difficulty": difficulty, "critical": sum(n == 1 for n in counts),
                       "positions": len(counts), "nodes": nodes})
-    return {"lines": lines, "note": "Good move = within 0.50 pawns of best; count depth 3."}
+    return {"lines": lines,
+            "note": f"Good move = within {margin_cp / 100:.2f} pawns of best; count depth {count_depth}."}
+
+
+def evaluate_position(payload: dict) -> dict:
+    root = BOARD.copy()
+    if root.is_game_over():
+        return {"message": f"Game over: {root.result()}"}
+    depth = bounded_setting(payload, "depth", 14, 1, 30)
+    variants = min(bounded_setting(payload, "variants", 3, 1, 8), root.legal_moves.count())
+    infos = get_engine().analyse(root, chess.engine.Limit(depth=depth), multipv=variants)
+    lines = []
+    for info in infos:
+        score = info["score"].pov(chess.WHITE)
+        cp = score.score(mate_score=100_000)
+        pv = info.get("pv", [])
+        san = root.variation_san(pv) if pv else ""
+        lines.append({"score": cp, "label": f"M{score.mate()}" if score.is_mate()
+                      else f"{cp / 100:+.2f}", "pv": san,
+                      "firstMove": pv[0].uci() if pv else None})
+    return {"depth": depth, "lines": lines}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -151,17 +184,35 @@ class Handler(BaseHTTPRequestHandler):
                     if move not in BOARD.legal_moves:
                         self.send_json({"error": "That move is not legal."}, 400)
                     else:
+                        REDO_STACK.clear()
+                        BOARD.push(move)
+                        self.send_json(game_state())
+                elif path == "/api/play-line":
+                    move = chess.Move.from_uci(payload["move"])
+                    if move not in BOARD.legal_moves:
+                        self.send_json({"error": "That suggested move is no longer legal."}, 400)
+                    else:
+                        REDO_STACK.clear()
                         BOARD.push(move)
                         self.send_json(game_state())
                 elif path == "/api/undo":
                     if BOARD.move_stack:
-                        BOARD.pop()
+                        REDO_STACK.append(BOARD.pop())
+                    self.send_json(game_state())
+                elif path == "/api/redo":
+                    if REDO_STACK:
+                        move = REDO_STACK.pop()
+                        if move in BOARD.legal_moves:
+                            BOARD.push(move)
                     self.send_json(game_state())
                 elif path == "/api/new":
                     BOARD.reset()
+                    REDO_STACK.clear()
                     self.send_json(game_state())
                 elif path == "/api/analyze":
-                    self.send_json(analyze_position())
+                    self.send_json(analyze_position(payload))
+                elif path == "/api/eval":
+                    self.send_json(evaluate_position(payload))
                 else:
                     self.send_error(404)
         except Exception as exc:
@@ -175,17 +226,21 @@ PAGE = r'''<!doctype html>
 *{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 18% 0%,#26392e,var(--bg) 60%);color:#f3f5ef;font:16px/1.45 system-ui,Segoe UI,sans-serif;min-height:100vh}
 .shell{max-width:1120px;margin:auto;padding:28px 20px 44px}.top{display:flex;justify-content:space-between;align-items:end;gap:16px;margin-bottom:20px}.eyebrow{color:var(--lime);font-size:.75rem;letter-spacing:.18em;text-transform:uppercase}.top h1{font-size:clamp(1.7rem,4vw,2.7rem);margin:.2rem 0}.top p{color:var(--muted);margin:0}.layout{display:grid;grid-template-columns:minmax(320px,640px) minmax(270px,1fr);gap:22px;align-items:start}.card{background:#1a2420eF;border:1px solid #ffffff17;border-radius:20px;padding:18px;box-shadow:0 20px 70px #0005}.status{display:flex;justify-content:space-between;color:var(--muted);margin-bottom:12px}.board{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));grid-template-rows:repeat(8,minmax(0,1fr));aspect-ratio:1;border:8px solid #31453a;border-radius:8px;overflow:hidden}.sq{border:0;position:relative;display:grid;place-items:center;padding:0;cursor:pointer;font-size:clamp(28px,6.6vw,66px);line-height:1}.sq.light{background:var(--light);color:#202722}.sq.dark{background:var(--dark);color:#f7f4e8}.sq.selected{box-shadow:inset 0 0 0 5px var(--lime)}.sq.target:after{content:"";position:absolute;width:24%;height:24%;background:#c8f169;border:2px solid #28372f80;border-radius:50%}.sq.capture:after{width:78%;height:78%;background:transparent;border:4px solid #c8f1a9aa}.piece{filter:drop-shadow(0 2px 1px #0005);z-index:1}.piece.white-piece{color:#fffdf4;-webkit-text-stroke:1px #293129;text-shadow:0 2px 3px #0007}.piece.black-piece{color:#202822;-webkit-text-stroke:.6px #f4eddd;text-shadow:0 2px 3px #0006}.coord{position:absolute;font:10px system-ui;opacity:.72;left:4px;bottom:2px}.controls{display:flex;gap:9px;margin-top:14px;flex-wrap:wrap}button.action{border:1px solid #ffffff22;background:#29372f;color:#f5f6ef;border-radius:10px;padding:10px 14px;font-weight:650;cursor:pointer}button.action.primary{background:var(--lime);color:#192019;border:0}button:hover{filter:brightness(1.12)}button:focus-visible,.sq:focus-visible{outline:3px solid #90c6ff;z-index:2}.panel h2{margin:0 0 10px}.panel p{color:var(--muted);margin:.5rem 0 1rem}.result{margin-top:14px;color:#e8eee8}.line{padding:12px 0;border-top:1px solid #ffffff19}.line strong{color:var(--lime)}.small{font-size:.86rem;color:var(--muted)}.moves{min-height:46px;max-height:140px;overflow:auto;line-height:1.8}.badge{display:inline-block;border:1px solid #ffffff24;border-radius:99px;padding:3px 8px;color:var(--lime);font-size:.8rem;margin-right:6px}.spinner{color:var(--lime)}
 @media(max-width:800px){.layout{grid-template-columns:1fr}.shell{padding:16px 12px}.card{padding:12px}.top{align-items:start;flex-direction:column}.sq{font-size:clamp(30px,10vw,62px)}}
+.evalbox{display:grid;grid-template-columns:30px 1fr;gap:12px;align-items:stretch;margin:12px 0 16px}.evalbox #evalLines{grid-column:1/-1}.evaltrack{height:190px;background:#1a211e;border:1px solid #ffffff35;border-radius:8px;overflow:hidden;position:relative}.evalwhite{position:absolute;bottom:0;left:0;right:0;height:50%;background:#f4efe2;transition:height .25s}.evaltext{display:flex;flex-direction:column;justify-content:space-between;color:var(--muted);font-size:.75rem;text-align:center}.evalreadout{font-size:1.55rem;font-weight:750;color:#f4efe2}.pvline{padding:7px 0;border-top:1px solid #ffffff19}.settings{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0}.settings label{font-size:.8rem;color:var(--muted);display:grid;gap:4px}.settings input{width:100%;padding:8px;background:#101714;color:#f5f6ef;border:1px solid #ffffff2a;border-radius:8px}.settings input:focus{outline:2px solid #90c6ff}
 </style></head><body><main class="shell"><header class="top"><div><div class="eyebrow">Humanfish · Chess lab</div><h1>Play a position. Find its pressure points.</h1><p>Play both sides on the board, then ask Stockfish how many moves keep each line healthy.</p></div><div class="badge" id="turn">White to move</div></header>
-<section class="layout"><div class="card"><div class="status"><span id="hint">Select a piece to begin</span><span id="check"></span></div><div id="board" class="board" role="grid" aria-label="Chessboard"></div><div class="controls"><button class="action" id="undo">Undo</button><button class="action" id="reset">New game</button><button class="action primary" id="analyze">Analyze difficulty</button></div></div><aside class="card panel"><h2>Game & analysis</h2><p class="small">Click a piece, then a highlighted square. You control White and Black.</p><div class="moves" id="moves">No moves yet.</div><div id="result" class="result"><span class="small">The difficulty report will appear here.</span></div></aside></section></main>
+<section class="layout"><div class="card"><div class="status"><span id="hint">Select a piece to begin</span><span id="check"></span></div><div id="board" class="board" role="grid" aria-label="Chessboard"></div><div class="controls"><button class="action" id="undo">Undo</button><button class="action" id="reset">New game</button></div></div><aside class="card panel"><h2>Stockfish evaluation</h2><div class="evalreadout" id="evalScore">Waiting for engine…</div><div class="small" id="evalDepth"></div><div class="evalbox"><div class="evaltext"><span>Black</span><span>White</span></div><div class="evaltrack" aria-label="Evaluation bar"><div class="evalwhite" id="evalWhite"></div></div><div id="evalLines"></div></div><h2>Analysis settings</h2><div class="settings"><label>Search depth<input id="depth" type="number" min="1" max="30" value="12"></label><label>Variants / lines<input id="variants" type="number" min="1" max="8" value="3"></label><label>Positions per line<input id="plies" type="number" min="1" max="20" value="6"></label><label>Move-count depth<input id="countDepth" type="number" min="1" max="15" value="4"></label><label>Good-move margin (cp)<input id="margin" type="number" min="0" max="500" value="50"></label></div><p class="small">Stockfish keeps evaluating the current position. Difficulty analysis checks each legal move and may take longer.</p><button class="action primary" id="analyze">Analyze difficulty</button><div class="moves" id="moves">No moves yet.</div><div id="result" class="result"><span class="small">Difficulty details will appear here.</span></div></aside></section></main>
 <script>
-const boardEl=document.querySelector('#board'),hintEl=document.querySelector('#hint'),resultEl=document.querySelector('#result');let state=null,selected=null,legal=[];
+const boardEl=document.querySelector('#board'),hintEl=document.querySelector('#hint'),resultEl=document.querySelector('#result');let state=null,selected=null,legal=[],evalRequest=0;
 async function api(url,data={}){const r=await fetch(url,{method:url==='/api/state'?'GET':'POST',headers:{'Content-Type':'application/json'},body:url==='/api/state'?undefined:JSON.stringify(data)});const d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');return d}
+function settings(){return Object.fromEntries(['depth','variants','plies','countDepth','margin'].map(id=>[id,Number(document.querySelector('#'+id).value)]))}
+async function refreshEval(){const request=++evalRequest;document.querySelector('#evalScore').textContent='Analyzing…';try{const d=await api('/api/eval',settings());if(request!==evalRequest)return;if(d.message){document.querySelector('#evalScore').textContent=d.message;document.querySelector('#evalDepth').textContent='';document.querySelector('#evalLines').innerHTML='';return}const first=d.lines[0];document.querySelector('#evalScore').textContent=first.label;document.querySelector('#evalDepth').textContent='Depth '+d.depth+' · score from White perspective';document.querySelector('#evalWhite').style.height=Math.max(0,Math.min(100,50+first.score/20))+'%';document.querySelector('#evalLines').innerHTML=d.lines.map((l,i)=>`<div class="pvline"><b>${i+1}.</b> ${l.label} <span class="small">${l.pv}</span></div>`).join('')}catch(e){if(request===evalRequest)document.querySelector('#evalScore').textContent=e.message}}
 function render(s){state=s;selected=null;legal=[];boardEl.innerHTML='';for(let i=0;i<64;i++){const b=document.createElement('button');const rank=7-Math.floor(i/8),file=i%8,square=String.fromCharCode(97+file)+(rank+1),piece=s.squares[i];b.className='sq '+((Math.floor(i/8)+file)%2?'dark':'light');b.setAttribute('role','gridcell');b.setAttribute('aria-label',(piece?piece.color+' '+piece.symbol+' ':'empty ')+square);b.dataset.square=square;b.innerHTML=(piece?'<span class="piece '+piece.color+'-piece">'+piece.symbol+'</span>':'')+((file===0||rank===0)?'<span class="coord">'+(file===0?rank+1:'')+(rank===0?String.fromCharCode(97+file):'')+'</span>':'');b.onclick=()=>clickSquare(square,b);boardEl.appendChild(b)}
- document.querySelector('#turn').textContent=s.over?'Game over':s.turn+' to move';document.querySelector('#check').textContent=s.check?'Check!':'';document.querySelector('#hint').textContent=s.over?`Result: ${s.result}`:'Select a piece to move';document.querySelector('#moves').textContent=s.moves[0]||'No moves yet.';}
+ document.querySelector('#turn').textContent=s.over?'Game over':s.turn+' to move';document.querySelector('#check').textContent=s.check?'Check!':'';document.querySelector('#hint').textContent=s.over?`Result: ${s.result}`:'Select a piece to move';document.querySelector('#moves').textContent=s.moves[0]||'No moves yet.';refreshEval();}
 async function clickSquare(sq,el){if(selected&&legal.includes(sq)){let promo='';const rank=sq[1];const from=selected;const src=boardEl.querySelector(`[data-square="${from}"]`);if(src&&src.textContent.includes('♙')&&rank==='8'||src&&src.textContent.includes('♟')&&rank==='1')promo=prompt('Promote to (q, r, b, n)','q')||'q';try{render(await api('/api/move',{move:from+sq+promo}))}catch(e){hintEl.textContent=e.message}return}
  const legalMoves=state.turn==='White'?['♙','♖','♘','♗','♕','♔']:['♟','♜','♞','♝','♛','♚'];if(!el.textContent||!legalMoves.some(p=>el.textContent.includes(p))){selected=null;legal=[];render(state);return}selected=sq;
  try{const fen=state.fen;const r=await fetch('/api/legal?from='+sq);const d=await r.json();legal=d.targets||[]}catch{};[...boardEl.children].forEach(tile=>{if(tile.dataset.square===selected)tile.classList.add('selected');if(legal.includes(tile.dataset.square))tile.classList.add('target')});hintEl.textContent=`${sq} selected · choose a highlighted destination`;}
-document.querySelector('#undo').onclick=async()=>render(await api('/api/undo'));document.querySelector('#reset').onclick=async()=>{render(await api('/api/new'));resultEl.innerHTML='<span class="small">New game started.</span>'};document.querySelector('#analyze').onclick=async()=>{resultEl.innerHTML='<span class="spinner">Analyzing… MultiPV checks every legal move, so this may take a little while.</span>';try{const d=await api('/api/analyze');if(d.message){resultEl.textContent=d.message;return}resultEl.innerHTML='<div class="small">'+d.note+'</div>'+d.lines.map((l,i)=>`<div class="line"><strong>Line ${i+1}</strong> · eval ${l.score>=0?'+':''}${l.score.toFixed(2)} · difficulty ${l.difficulty.toFixed(0)}/100<br>${l.moves}<br><span class="small">${l.critical}/${l.positions} positions have exactly one good move</span></div>`).join('')}catch(e){resultEl.textContent=e.message}};
+document.querySelector('#undo').onclick=async()=>render(await api('/api/undo'));document.querySelector('#reset').onclick=async()=>{render(await api('/api/new'));resultEl.innerHTML='<span class="small">New game started.</span>'};document.querySelector('#analyze').onclick=async()=>{resultEl.innerHTML='<span class="spinner">Analyzing difficulty… MultiPV checks every legal move at each selected position.</span>';try{const d=await api('/api/analyze',settings());if(d.message){resultEl.textContent=d.message;return}resultEl.innerHTML='<div class="small">'+d.note+'</div>'+d.lines.map((l,i)=>`<div class="line"><strong>Line ${i+1}</strong> · eval ${l.score>=0?'+':''}${l.score.toFixed(2)} · difficulty ${l.difficulty.toFixed(0)}/100<br>${l.moves}<br><span class="small">${l.critical}/${l.positions} positions have exactly one good move</span></div>`).join('')}catch(e){resultEl.textContent=e.message}};
+['depth','variants'].forEach(id=>document.querySelector('#'+id).addEventListener('change',refreshEval));
 api('/api/state').then(render);
 </script></body></html>'''
 
@@ -199,7 +254,6 @@ def main() -> None:
     ENGINE_PATH = args.engine.resolve() if args.engine else None
     if ENGINE_PATH and not ENGINE_PATH.is_file():
         parser.error(f"Stockfish executable not found: {ENGINE_PATH}")
-    (ROOT / "chessboard.html").write_text(PAGE, encoding="utf-8")
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"Humanfish is ready at http://127.0.0.1:{args.port} (press Ctrl+C to stop)")
     try:

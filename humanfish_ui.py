@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Local chessboard UI for Humanfish. Requires python-chess."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+import chess
+import chess.engine
+
+
+ROOT = Path(__file__).resolve().parent
+BOARD = chess.Board()
+ENGINE: chess.engine.SimpleEngine | None = None
+ENGINE_PATH: Path | None = None
+LOCK = threading.RLock()
+
+
+def game_state() -> dict:
+    squares = []
+    for rank in range(7, -1, -1):
+        for file in range(8):
+            piece = BOARD.piece_at(chess.square(file, rank))
+            squares.append(piece.unicode_symbol() if piece else "")
+    history_board = chess.Board()
+    san_moves = []
+    for move in BOARD.move_stack:
+        san_moves.append(history_board.san(move))
+        history_board.push(move)
+    moves_text = " ".join(
+        (f"{index // 2 + 1}. " if index % 2 == 0 else "") + san
+        for index, san in enumerate(san_moves)
+    )
+    return {
+        "squares": squares,
+        "turn": "White" if BOARD.turn else "Black",
+        "check": BOARD.is_check(),
+        "over": BOARD.is_game_over(),
+        "result": BOARD.result() if BOARD.is_game_over() else None,
+        "moves": [moves_text],
+        "fen": BOARD.fen(),
+    }
+
+
+def get_engine() -> chess.engine.SimpleEngine:
+    global ENGINE
+    if ENGINE is None:
+        if ENGINE_PATH is None:
+            raise RuntimeError("Start the UI with the path to stockfish.exe to enable analysis.")
+        ENGINE = chess.engine.SimpleEngine.popen_uci(str(ENGINE_PATH))
+        ENGINE.configure({"Threads": 1, "Hash": 128})
+    return ENGINE
+
+
+def analyze_position() -> dict:
+    engine = get_engine()
+    root = BOARD.copy()
+    if root.is_game_over():
+        return {"message": "The game is over; there is no position to analyze."}
+
+    variants = min(2, root.legal_moves.count())
+    root_lines = engine.analyse(root, chess.engine.Limit(depth=8), multipv=variants)
+    lines = []
+    for info in root_lines:
+        pv = info.get("pv", [])
+        if not pv:
+            continue
+        line_board = root.copy()
+        san_line = line_board.variation_san(pv)
+        score = info["score"].pov(root.turn).score(mate_score=100_000)
+        counts = []
+        nodes = []
+        for move in pv[:4]:
+            legal_count = line_board.legal_moves.count()
+            if not legal_count:
+                break
+            node_infos = engine.analyse(
+                line_board, chess.engine.Limit(depth=3), multipv=legal_count
+            )
+            scores = [item["score"].pov(line_board.turn).score(mate_score=100_000)
+                      for item in node_infos]
+            best = max(scores)
+            good = sum(value >= best - 50 for value in scores)
+            counts.append(good)
+            nodes.append({"side": "White" if line_board.turn else "Black",
+                          "move": move.uci(), "good": good, "legal": legal_count})
+            line_board.push(move)
+        difficulty = (100 * sum(1 / count for count in counts) / len(counts)) if counts else 0
+        lines.append({"moves": san_line, "score": score / 100,
+                      "difficulty": difficulty, "critical": sum(n == 1 for n in counts),
+                      "positions": len(counts), "nodes": nodes})
+    return {"lines": lines, "note": "Good move = within 0.50 pawns of best; count depth 3."}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, _format: str, *_args) -> None:
+        pass
+
+    def send_json(self, payload: dict, status: int = 200) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/state":
+            with LOCK:
+                self.send_json(game_state())
+            return
+        if parsed.path == "/api/legal":
+            from urllib.parse import parse_qs
+            square_arg = parse_qs(parsed.query).get("from", [""])[0]
+            try:
+                origin = chess.parse_square(square_arg)
+                with LOCK:
+                    targets = [chess.square_name(move.to_square) for move in BOARD.legal_moves
+                               if move.from_square == origin]
+                self.send_json({"targets": targets})
+            except ValueError:
+                self.send_json({"error": "Invalid square."}, 400)
+            return
+        if parsed.path not in ("/", "/index.html"):
+            self.send_error(404)
+            return
+        page = (ROOT / "chessboard.html").read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
+
+    def do_POST(self) -> None:
+        try:
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            path = urlparse(self.path).path
+            with LOCK:
+                if path == "/api/move":
+                    move = chess.Move.from_uci(payload["move"])
+                    if move not in BOARD.legal_moves:
+                        self.send_json({"error": "That move is not legal."}, 400)
+                    else:
+                        BOARD.push(move)
+                        self.send_json(game_state())
+                elif path == "/api/undo":
+                    if BOARD.move_stack:
+                        BOARD.pop()
+                    self.send_json(game_state())
+                elif path == "/api/new":
+                    BOARD.reset()
+                    self.send_json(game_state())
+                elif path == "/api/analyze":
+                    self.send_json(analyze_position())
+                else:
+                    self.send_error(404)
+        except Exception as exc:
+            self.send_json({"error": str(exc)}, 500)
+
+
+PAGE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Humanfish Chess Lab</title><style>
+:root{color-scheme:dark;--bg:#101714;--panel:#1a2420;--muted:#a8b7ae;--lime:#c8f169;--light:#e8dfcc;--dark:#758b78}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 18% 0%,#26392e,var(--bg) 60%);color:#f3f5ef;font:16px/1.45 system-ui,Segoe UI,sans-serif;min-height:100vh}
+.shell{max-width:1120px;margin:auto;padding:28px 20px 44px}.top{display:flex;justify-content:space-between;align-items:end;gap:16px;margin-bottom:20px}.eyebrow{color:var(--lime);font-size:.75rem;letter-spacing:.18em;text-transform:uppercase}.top h1{font-size:clamp(1.7rem,4vw,2.7rem);margin:.2rem 0}.top p{color:var(--muted);margin:0}.layout{display:grid;grid-template-columns:minmax(320px,640px) minmax(270px,1fr);gap:22px;align-items:start}.card{background:#1a2420eF;border:1px solid #ffffff17;border-radius:20px;padding:18px;box-shadow:0 20px 70px #0005}.status{display:flex;justify-content:space-between;color:var(--muted);margin-bottom:12px}.board{display:grid;grid-template-columns:repeat(8,1fr);aspect-ratio:1;border:8px solid #31453a;border-radius:8px;overflow:hidden}.sq{border:0;position:relative;display:grid;place-items:center;padding:0;cursor:pointer;font-size:clamp(28px,6.6vw,66px);line-height:1}.sq.light{background:var(--light);color:#202722}.sq.dark{background:var(--dark);color:#f7f4e8}.sq.selected{box-shadow:inset 0 0 0 5px var(--lime)}.sq.target:after{content:"";position:absolute;width:24%;height:24%;background:#c8f1 69; border:2px solid #28372f80;border-radius:50%}.sq.capture:after{width:78%;height:78%;background:transparent;border:4px solid #c8f1a9aa}.piece{filter:drop-shadow(0 2px 1px #0005);z-index:1}.coord{position:absolute;font:10px system-ui;opacity:.72;left:4px;bottom:2px}.controls{display:flex;gap:9px;margin-top:14px;flex-wrap:wrap}button.action{border:1px solid #ffffff22;background:#29372f;color:#f5f6ef;border-radius:10px;padding:10px 14px;font-weight:650;cursor:pointer}button.action.primary{background:var(--lime);color:#192019;border:0}button:hover{filter:brightness(1.12)}button:focus-visible,.sq:focus-visible{outline:3px solid #90c6ff;z-index:2}.panel h2{margin:0 0 10px}.panel p{color:var(--muted);margin:.5rem 0 1rem}.result{margin-top:14px;color:#e8eee8}.line{padding:12px 0;border-top:1px solid #ffffff19}.line strong{color:var(--lime)}.small{font-size:.86rem;color:var(--muted)}.moves{min-height:46px;max-height:140px;overflow:auto;line-height:1.8}.badge{display:inline-block;border:1px solid #ffffff24;border-radius:99px;padding:3px 8px;color:var(--lime);font-size:.8rem;margin-right:6px}.spinner{color:var(--lime)}
+@media(max-width:800px){.layout{grid-template-columns:1fr}.shell{padding:16px 12px}.card{padding:12px}.top{align-items:start;flex-direction:column}.sq{font-size:clamp(30px,10vw,62px)}}
+</style></head><body><main class="shell"><header class="top"><div><div class="eyebrow">Humanfish · Chess lab</div><h1>Play a position. Find its pressure points.</h1><p>Play both sides on the board, then ask Stockfish how many moves keep each line healthy.</p></div><div class="badge" id="turn">White to move</div></header>
+<section class="layout"><div class="card"><div class="status"><span id="hint">Select a piece to begin</span><span id="check"></span></div><div id="board" class="board" role="grid" aria-label="Chessboard"></div><div class="controls"><button class="action" id="undo">Undo</button><button class="action" id="reset">New game</button><button class="action primary" id="analyze">Analyze difficulty</button></div></div><aside class="card panel"><h2>Game & analysis</h2><p class="small">Click a piece, then a highlighted square. You control White and Black.</p><div class="moves" id="moves">No moves yet.</div><div id="result" class="result"><span class="small">The difficulty report will appear here.</span></div></aside></section></main>
+<script>
+const boardEl=document.querySelector('#board'),hintEl=document.querySelector('#hint'),resultEl=document.querySelector('#result');let state=null,selected=null,legal=[];
+async function api(url,data={}){const r=await fetch(url,{method:url==='/api/state'?'GET':'POST',headers:{'Content-Type':'application/json'},body:url==='/api/state'?undefined:JSON.stringify(data)});const d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');return d}
+function render(s){state=s;selected=null;legal=[];boardEl.innerHTML='';for(let i=0;i<64;i++){const b=document.createElement('button');const rank=7-Math.floor(i/8),file=i%8,square=String.fromCharCode(97+file)+(rank+1),piece=s.squares[i];b.className='sq '+((Math.floor(i/8)+file)%2?'dark':'light');b.setAttribute('role','gridcell');b.setAttribute('aria-label',(piece?piece+' ':'empty ')+square);b.dataset.square=square;b.innerHTML=(piece?'<span class="piece">'+piece+'</span>':'')+((file===0||rank===0)?'<span class="coord">'+(file===0?rank+1:'')+(rank===0?String.fromCharCode(97+file):'')+'</span>':'');b.onclick=()=>clickSquare(square,b);boardEl.appendChild(b)}
+ document.querySelector('#turn').textContent=s.over?'Game over':s.turn+' to move';document.querySelector('#check').textContent=s.check?'Check!':'';document.querySelector('#hint').textContent=s.over?`Result: ${s.result}`:'Select a piece to move';document.querySelector('#moves').textContent=s.moves[0]||'No moves yet.';}
+async function clickSquare(sq,el){if(selected&&legal.includes(sq)){let promo='';const rank=sq[1];const from=selected;const src=boardEl.querySelector(`[data-square="${from}"]`);if(src&&src.textContent.includes('♙')&&rank==='8'||src&&src.textContent.includes('♟')&&rank==='1')promo=prompt('Promote to (q, r, b, n)','q')||'q';try{render(await api('/api/move',{move:from+sq+promo}))}catch(e){hintEl.textContent=e.message}return}
+ const legalMoves=state.turn==='White'?['♙','♖','♘','♗','♕','♔']:['♟','♜','♞','♝','♛','♚'];if(!el.textContent||!legalMoves.some(p=>el.textContent.includes(p))){selected=null;legal=[];render(state);return}selected=sq;
+ try{const fen=state.fen;const r=await fetch('/api/legal?from='+sq);const d=await r.json();legal=d.targets||[]}catch{};[...boardEl.children].forEach(tile=>{if(tile.dataset.square===selected)tile.classList.add('selected');if(legal.includes(tile.dataset.square))tile.classList.add('target')});hintEl.textContent=`${sq} selected · choose a highlighted destination`;}
+document.querySelector('#undo').onclick=async()=>render(await api('/api/undo'));document.querySelector('#reset').onclick=async()=>{render(await api('/api/new'));resultEl.innerHTML='<span class="small">New game started.</span>'};document.querySelector('#analyze').onclick=async()=>{resultEl.innerHTML='<span class="spinner">Analyzing… MultiPV checks every legal move, so this may take a little while.</span>';try{const d=await api('/api/analyze');if(d.message){resultEl.textContent=d.message;return}resultEl.innerHTML='<div class="small">'+d.note+'</div>'+d.lines.map((l,i)=>`<div class="line"><strong>Line ${i+1}</strong> · eval ${l.score>=0?'+':''}${l.score.toFixed(2)} · difficulty ${l.difficulty.toFixed(0)}/100<br>${l.moves}<br><span class="small">${l.critical}/${l.positions} positions have exactly one good move</span></div>`).join('')}catch(e){resultEl.textContent=e.message}};
+api('/api/state').then(render);
+</script></body></html>'''
+
+
+def main() -> None:
+    global ENGINE_PATH
+    parser = argparse.ArgumentParser(description="Start the Humanfish local chessboard UI")
+    parser.add_argument("engine", type=Path, nargs="?", help="Path to stockfish.exe (optional for play-only mode)")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    ENGINE_PATH = args.engine.resolve() if args.engine else None
+    if ENGINE_PATH and not ENGINE_PATH.is_file():
+        parser.error(f"Stockfish executable not found: {ENGINE_PATH}")
+    (ROOT / "chessboard.html").write_text(PAGE, encoding="utf-8")
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    print(f"Humanfish is ready at http://127.0.0.1:{args.port} (press Ctrl+C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        if ENGINE is not None:
+            ENGINE.quit()
+
+
+if __name__ == "__main__":
+    main()

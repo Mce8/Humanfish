@@ -31,3 +31,17 @@ lower-depth command above.
 
 Stockfish source and its license notices are preserved in `Stockfish-master`. See
 `Stockfish-master/Copying.txt` for its GPL-3.0 license.
+
+## Interactive chessboard
+
+The local browser UI lets you play both colors, undo moves, start a new game, and
+analyze the current position. Install the same Python dependency, then run:
+
+```powershell
+py .\humanfish_ui.py "C:\path\to\stockfish.exe"
+```
+
+Open the address printed in the terminal (by default `http://127.0.0.1:8765`).
+You can omit the executable path to play without analysis. Stop the local server with
+Ctrl+C. The first UI analysis uses depth 8 for candidate lines and depth 3 to count
+good moves at the next four positions; deeper or broader analysis will take longer.
